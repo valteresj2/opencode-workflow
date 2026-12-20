@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "ES2021",
+    "module": "Preserve",
+    "moduleResolution": "Bundler",
+    "esModuleInterop": true,
+    "noEmit": true,
+    "strict": true,
+    "lib": ["ES2023"],
+    "types": [],
+    "paths": {
+      "@opencode/plugin": ["../../opencode/packages/desktop/plugins/types/plugin.d.ts"],
+      "@opencode/ui": ["../../opencode/packages/desktop/plugins/types/ui.d.ts"]
+    }
+  },
+  "files": ["../../opencode/packages/desktop/plugins/opencode.d.ts", "init.ts", "graph.ts"]
+}

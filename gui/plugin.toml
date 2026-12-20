@@ -1,0 +1,6 @@
+id = "workflow"
+name = "Workflow"
+version = "0.1.0"
+contract = "1.22"
+entry = "init.ts"
+description = "Shows each request of a session as a live graph of steps and tool calls"

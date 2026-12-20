@@ -1,0 +1,15 @@
+{
+  "name": "opencode-workflow",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": ["gui"],
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bun ../opencode/node_modules/@typescript/native/bin/tsc -p gui/tsconfig.json"
+  }
+}
