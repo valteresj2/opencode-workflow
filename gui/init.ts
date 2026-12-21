@@ -16,11 +16,12 @@ import {
   tokenCells,
   toolNote,
   toolStatusOf,
+  waitingBanner,
   wordsOf,
 } from "./explain"
 import type { Explanation, Section } from "./explain"
-import { branchOf, buildRequests, holdForBranches, layout, linkChildren, SUBAGENT_TOOLS, totalTokens } from "./graph"
-import type { ChildSession, Graph, Live, Node, Request, Status, Tokens } from "./graph"
+import { branchOf, buildRequests, holdForBranches, layout, linkChildren, markWaiting, SUBAGENT_TOOLS, totalTokens, waitingOf } from "./graph"
+import type { ChildSession, Graph, Live, Node, Pending, Request, Status, Step, Tokens } from "./graph"
 
 const PANEL = "graph"
 /** One page of the newest messages: enough for the latest requests of a long session. */
@@ -101,6 +102,14 @@ export default plugin.defineWindow((ctx) => {
     changed.Fire()
   })
 
+  // A permission asked or answered changes which boxes wait, and brings no session event of its own.
+  Server.OnEvent("permission.").Connect((event) => {
+    const sessionId = event.data?.sessionID
+    const key = typeof sessionId === "string" ? sessionId : "*"
+    events[key] = (events[key] ?? 0) + 1
+    changed.Fire()
+  })
+
   const open = () => Layout.OpenPanel(PANEL)
   const language = () => languageOf(App.Locale())
 
@@ -112,6 +121,12 @@ export default plugin.defineWindow((ctx) => {
   function children(sessionId: string) {
     const version = (events[sessionId] ?? 0) + (events["*"] ?? 0)
     return Server.Resource(`/api/session?parentID=${Server.EncodeUri(sessionId)}&order=asc&limit=${PAGE}`, version)
+  }
+
+  /** What a session waits for the user to allow. The server keeps it in memory only, so it is read, never stored. */
+  function permissions(sessionId: string) {
+    const version = (events[sessionId] ?? 0) + (events["*"] ?? 0)
+    return Server.Resource(`/api/session/${Server.EncodeUri(sessionId)}/permission`, version)
   }
 
   const listOf = (json: any): any[] => (Array.isArray(json) ? json : Array.isArray(json?.data) ? json.data : Array.isArray(json?.data?.items) ? json.data.items : [])
@@ -139,10 +154,18 @@ export default plugin.defineWindow((ctx) => {
         const inner = load(child.id)
         versions.push(`${child.id}:${inner.generation}`)
         const data = inner.json?.data
-        if (Array.isArray(data)) tool.branch = branchOf(child, buildRequests(data.slice().reverse(), live))
+        if (!Array.isArray(data)) continue
+        const asks = permissions(child.id)
+        versions.push(`${child.id}:asks:${asks.generation}`)
+        const built = buildRequests(data.slice().reverse(), live)
+        markWaiting(built, child.id, listOf(asks.json) as Pending[])
+        tool.branch = branchOf(child, built)
       }
       holdForBranches(requests)
     }
+    const asks = permissions(sessionId)
+    versions.push(`asks:${asks.generation}`)
+    markWaiting(requests, sessionId, listOf(asks.json) as Pending[])
     return { read, versions, requests }
   }
 
@@ -173,7 +196,7 @@ export default plugin.defineWindow((ctx) => {
         : null
       // Above the sections, which can be long enough to scroll it out of sight.
       const parts = details(found)
-      return card([...parts.slice(0, 2), enter, ...parts.slice(2)])
+      return card([...parts.slice(0, 3), enter, ...parts.slice(3)])
     },
   })
 
@@ -264,6 +287,7 @@ export default plugin.defineWindow((ctx) => {
             found === -1 ? ui.text(words.following, { size: 12, color: "status-info" }) : null,
           ]),
           ui.divider(),
+          banner(requests[index], sessionId),
           ui.col({ w: "full", grow: 1, scrollY: true, scrollX: true }, [draw(layout(requests[index], props.width), requests[index], sessionId, root)]),
           ui.divider(),
           ui.row({ w: "full", px: 14, py: 6 }, [ui.text(words.hint, { size: 11, color: "text-weaker" })]),
@@ -271,6 +295,17 @@ export default plugin.defineWindow((ctx) => {
       })
     },
   })
+
+  /** Above the graph while the request waits for the user: the graph alone would show it as running. */
+  function banner(request: Request, sessionId: string) {
+    const first = request.waiting?.[0]
+    if (!first) return null
+    return ui.row({ key: "workflow-waiting", w: "full", px: 12, py: 8, gap: 8, align: "center", fill: "status-warning-bg", role: "status" }, [
+      ui.icon("lock", { size: 14, color: "status-warning" }),
+      ui.text(waitingBanner(first, sessionId, language()), { grow: 1, shrink: true, size: 12, weight: "medium", wrap: true, color: "text-strong" }),
+      request.waiting && request.waiting.length > 1 ? ui.text(`+${request.waiting.length - 1}`, { size: 11, color: "text-weak" }) : null,
+    ])
+  }
 
   function notice(text: string) {
     return ui.col({ w: "full", pad: 16 }, [ui.text(text, { size: 12, color: "text-weak" })])
@@ -288,6 +323,9 @@ export default plugin.defineWindow((ctx) => {
   }
 
   const mark = (status: Status) => ui.icon(statusIcon[status], { size: 14, color: ink[status], spin: status === "running" })
+  /** Shown for a box that waits for the user, in place of its running mark. */
+  const lock = () => ui.icon("lock", { size: 14, color: "status-warning" })
+  const stepWaits = (step: Step) => step.tools.some((tool) => waitingOf(tool))
 
   function box(node: Node, request: Request, sessionId: string, root: string) {
     const words = wordsOf(language())
@@ -319,16 +357,18 @@ export default plugin.defineWindow((ctx) => {
     const note = tool ? (SUBAGENT_TOOLS.has(tool.name) ? branchNote(tool, language()) : toolNote(tool, language())) : step ? stepNote(step, language()) : requestFacts(request, language()).join(" · ")
     const time = duration(tool ? (tool.branch ? undefined : tool.ms) : step?.ms, language())
     const isRequest = node.kind === "request"
+    const waits = tool ? Boolean(waitingOf(tool)) : isRequest ? Boolean(request.waiting) : step ? stepWaits(step) : false
+    const right = waits ? lock() : (tool && status === "running") || isRequest ? mark(status) : tool?.branch ? ui.icon("chevron-right", { size: 12, color: "icon-weak" }) : null
     return ui.row(
       {
         ...frame,
-        label: `${title}, ${statusWord(status, language())}`,
-        fill: isRequest ? "accent-subtle" : tint[status],
+        label: `${title}, ${waits ? words.waiting : statusWord(status, language())}`,
+        fill: isRequest ? "accent-subtle" : waits ? "status-warning-bg" : tint[status],
         hover: "surface-hover",
-        border: status === "ok" ? "border-base" : ink[status],
+        border: waits ? "status-warning" : status === "ok" ? "border-base" : ink[status],
       },
       [
-        tool ? ui.icon(toolIcon[tool.name] ?? "cube", { size: 14, color: ink[status] }) : isRequest ? ui.icon("speech-bubble", { size: 16, color: "icon-strong" }) : mark(node.status),
+        tool ? ui.icon(toolIcon[tool.name] ?? "cube", { size: 14, color: waits ? "status-warning" : ink[status] }) : isRequest ? ui.icon("speech-bubble", { size: 16, color: "icon-strong" }) : waits ? lock() : mark(node.status),
         ui.col({ grow: 1, shrink: true, gap: 1 }, [
           ui.row({ w: "full", gap: 6, align: "center" }, [
             ui.text(title, { grow: 1, shrink: true, size: 12, weight: isRequest ? "semibold" : "medium", truncate: true, color: "text-strong" }),
@@ -337,7 +377,7 @@ export default plugin.defineWindow((ctx) => {
           note ? ui.text(note, { w: "full", size: 11, mono: Boolean(tool), truncate: true, color: isRequest ? "text-base" : "text-weak" }) : null,
           tool ? null : tokenRow(isRequest ? totalTokens(request.steps) : step?.tokens, (value) => compact(value, language()), isRequest ? "text-base" : "text-weak"),
         ]),
-        (tool && status === "running") || isRequest ? mark(status) : tool?.branch ? ui.icon("chevron-right", { size: 12, color: "icon-weak" }) : null,
+        isRequest || tool ? right : null,
       ],
     )
   }
@@ -364,11 +404,17 @@ export default plugin.defineWindow((ctx) => {
   function details(found: Explanation) {
     return [
       ui.row({ w: "full", gap: 8, align: "center" }, [
-        mark(found.status),
+        found.waiting ? lock() : mark(found.status),
         ui.text(found.title, { grow: 1, shrink: true, size: 13, weight: "semibold", truncate: true, color: "text-strong" }),
-        ui.text(statusWord(found.status, language()), { size: 11, weight: "medium", noWrap: true, color: ink[found.status] }),
+        ui.text(found.waiting ? wordsOf(language()).waiting : statusWord(found.status, language()), { size: 11, weight: "medium", noWrap: true, color: found.waiting ? "status-warning" : ink[found.status] }),
       ]),
       ui.text(found.summary, { w: "full", size: 13, wrap: true, selectable: true }),
+      found.waiting
+        ? ui.row({ w: "full", pad: 8, gap: 8, radius: 6, fill: "status-warning-bg", role: "alert" }, [
+            ui.icon("lock", { size: 14, color: "status-warning" }),
+            ui.text(found.waiting, { grow: 1, shrink: true, size: 12, wrap: true, selectable: true, color: "text-strong" }),
+          ])
+        : null,
       found.facts.length > 0 ? ui.text(found.facts.join("  ·  "), { w: "full", size: 11, wrap: true, color: "text-weak" }) : null,
       found.tokens
         ? ui.col({ w: "full", gap: 2 }, [

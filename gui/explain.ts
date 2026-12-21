@@ -1,7 +1,7 @@
 // Says in words what each box of a workflow did or is doing. Pure, like graph.ts.
 // Everything comes from what the session stored: no model is asked.
 import { SUBAGENT_TOOLS, totalTokens } from "./graph"
-import type { Branch, Request, Status, Step, Tokens, ToolGroup } from "./graph"
+import type { Branch, Request, Status, Step, Tokens, ToolGroup, Waiting } from "./graph"
 
 export type Language = "en" | "pt"
 /** The app's ids for Portuguese are `br` and, in other builds, `pt` or `pt-BR`. */
@@ -24,6 +24,8 @@ export interface Explanation {
   /** A step's count, also shown for its calls, which have none of their own. */
   tokens?: { label: string; counts: Tokens; note?: string }
   sections: Section[]
+  /** Set while opencode waits for the user to allow something it does. */
+  waiting?: string
 }
 
 /** Done, doing, tried. `{x}` is what the call worked on. */
@@ -82,6 +84,7 @@ const WORDS = {
     stepFailed: "This step stopped with an error", requestOk: "Finished", requestRunning: "Still working", requestFailed: "Ended before finishing",
     steps: ["1 step", "{n} steps"], calls: ["1 tool call", "{n} tool calls"], stepTokens: "Tokens of this step", toolTokens: "Tokens of the whole step, as calls are not counted one by one", requestTokens: "Tokens of all steps", reasoning: "{n} of the output went to reasoning", noText: "(no prompt text)",
     branchTokens: "Tokens of the subagent, all its steps", branchDid: "What the subagent did", branchAnswer: "The subagent's answer", branchSteps: "The subagent took {a} and made {b}", branchWaiting: "Its session has not been found yet", openBranch: "Open the subagent's workflow", back: "Back", subagentOf: "Subagent: {x}", agentKind: "{x} agent",
+    waiting: "Waiting for you", waitingFor: "opencode is waiting for you to allow it to {x}.", waitingSub: "The subagent is waiting for you to allow it to {x}.", waitingMore: "{n} more requests wait too.", reply: "Answer the request in the conversation, and the work goes on.", bannerOne: "Waiting for your permission: {x}", bannerSub: "The subagent is waiting for your permission: {x}", declined: "You declined this call when opencode asked for permission.", blocked: "A permission rule in your opencode settings blocked this call.", innerFailed: "opencode does not store why a call inside execute failed: a declined permission is one reason.",
     of: "Previous request", next: "Next request", position: "Request {a} of {n}", following: "Following", loading: "Loading the session…", empty: "No requests in this session yet.",
     more: "+{n} more", cut: "{n} steps, drawing cut short", gone: "This box is no longer in the graph.", hint: "Click a box to see what it did.",
   },
@@ -95,6 +98,7 @@ const WORDS = {
     stepFailed: "Esta etapa parou com um erro", requestOk: "Terminou", requestRunning: "Ainda está trabalhando", requestFailed: "Parou antes de terminar",
     steps: ["1 etapa", "{n} etapas"], calls: ["1 chamada de ferramenta", "{n} chamadas de ferramentas"], stepTokens: "Tokens desta etapa", toolTokens: "Tokens da etapa inteira, pois não são contados por ferramenta", requestTokens: "Tokens de todas as etapas", reasoning: "{n} do output foram de raciocínio", noText: "(pedido sem texto)",
     branchTokens: "Tokens do subagente, em todas as etapas", branchDid: "O que o subagente fez", branchAnswer: "Resposta do subagente", branchSteps: "O subagente fez {a} e {b}", branchWaiting: "A sessão dele ainda não foi encontrada", openBranch: "Abrir o fluxo do subagente", back: "Voltar", subagentOf: "Subagente: {x}", agentKind: "agente {x}",
+    waiting: "Aguardando você", waitingFor: "O opencode está esperando você permitir {x}.", waitingSub: "O subagente está esperando você permitir {x}.", waitingMore: "Outros {n} pedidos também esperam.", reply: "Responda o pedido na conversa para o trabalho continuar.", bannerOne: "Aguardando sua permissão: {x}", bannerSub: "O subagente aguarda sua permissão: {x}", declined: "Você negou esta chamada quando o opencode pediu permissão.", blocked: "Uma regra de permissão nas suas configurações do opencode bloqueou esta chamada.", innerFailed: "O opencode não grava por que uma chamada dentro do execute falhou: uma permissão negada é um dos motivos.",
     of: "Pedido anterior", next: "Próximo pedido", position: "Pedido {a} de {n}", following: "Acompanhando", loading: "Carregando a sessão…", empty: "Esta sessão ainda não tem pedidos.",
     more: "+{n} outras", cut: "{n} etapas, desenho cortado", gone: "Esta caixa não está mais no grafo.", hint: "Clique em uma caixa para ver o que ela fez.",
   },
@@ -241,15 +245,18 @@ export function explainTool(tool: ToolGroup, language: Language, step?: Step): E
       facts: branch.facts,
       tokens: branch.tokens,
       sections: [...sections, ...branch.sections],
+      waiting: tool.waiting ? waitingText([tool.waiting], false, language) : waitingText(tool.branch?.waiting ?? [], true, language),
     }
   }
+  const why = tool.status !== "error" ? undefined : DECLINED.test(tool.error ?? "") ? words.declined : BLOCKED.test(tool.error ?? "") ? words.blocked : !tool.error && tool.inner ? words.innerFailed : undefined
   return {
     title: tool.name,
     status: tool.status,
-    summary: `${toolSentence(tool, language)}.${exit === undefined ? "" : ` ${fill(words.exit, { n: exit })}.`}`,
+    summary: `${toolSentence(tool, language)}.${exit === undefined ? "" : ` ${fill(words.exit, { n: exit })}.`}${why ? ` ${why}` : ""}`,
     facts: [duration(tool.ms, language)].filter(Boolean),
     tokens: tokensFact(words.toolTokens, step?.tokens, language),
     sections,
+    waiting: tool.waiting && waitingText([tool.waiting], false, language),
   }
 }
 
@@ -287,6 +294,7 @@ export function explainStep(step: Step, index: number, language: Language): Expl
     facts: [duration(step.ms, language), step.model.slice(step.model.lastIndexOf("/") + 1)].filter(Boolean),
     tokens: tokensFact(words.stepTokens, step.tokens, language),
     sections,
+    waiting: waitingText(step.tools.flatMap((tool) => (tool.waiting ? [tool.waiting] : [])), false, language) ?? waitingText(step.tools.flatMap((tool) => tool.branch?.waiting ?? []), true, language),
   }
 }
 
@@ -316,5 +324,37 @@ export function explainRequest(request: Request, language: Language): Explanatio
     facts: facts.slice(2),
     tokens: tokensFact(words.requestTokens, totalTokens(request.steps), language),
     sections,
+    waiting: waitingText(request.waiting ?? [], false, language),
   }
+}
+
+/** How opencode words a call the user declined, and one a permission rule blocked. */
+const DECLINED = /declined this tool call|rejected permission/i
+const BLOCKED = /^Permission denied:/i
+
+const ACTIONS: Record<Language, Record<string, string>> = {
+  en: { read: "read {x}", edit: "edit {x}", write: "write {x}", patch: "change {x}", bash: "run {x}", shell: "run {x}", external_directory: "work outside the project, in {x}", webfetch: "open {x}", websearch: "search the web for {x}", task: "start a subagent", subagent: "start a subagent", doom_loop: "repeat the same call again" },
+  pt: { read: "ler {x}", edit: "editar {x}", write: "criar {x}", patch: "mudar {x}", bash: "rodar {x}", shell: "rodar {x}", external_directory: "trabalhar fora do projeto, em {x}", webfetch: "abrir {x}", websearch: "pesquisar na web {x}", task: "iniciar um subagente", subagent: "iniciar um subagente", doom_loop: "repetir a mesma chamada de novo" },
+}
+
+/** What a permission is for, as in "read .env". Names the action as is when it is not a known one. */
+export function waitingAction(waiting: Waiting, language: Language): string {
+  const what = waiting.resources.filter((item) => item !== "*").slice(0, 3).join(", ")
+  const verb = ACTIONS[language][waiting.action]
+  if (verb) return fill(verb, { x: what }).trim()
+  return [waiting.action, what].filter(Boolean).join(" ")
+}
+
+/** The line shown above a request's graph while it waits: whose permission, and for what. */
+export function waitingBanner(waiting: Waiting, sessionId: string, language: Language): string {
+  const words = WORDS[language]
+  return fill(waiting.sessionId === sessionId ? words.bannerOne : words.bannerSub, { x: waitingAction(waiting, language) })
+}
+
+function waitingText(list: readonly Waiting[], sub: boolean, language: Language): string | undefined {
+  const first = list[0]
+  if (!first) return undefined
+  const words = WORDS[language]
+  const more = list.length > 1 ? ` ${fill(words.waitingMore, { n: list.length - 1 })}` : ""
+  return `${fill(sub ? words.waitingSub : words.waitingFor, { x: waitingAction(first, language) })}${more} ${words.reply}`
 }

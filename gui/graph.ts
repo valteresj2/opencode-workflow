@@ -29,6 +29,29 @@ export interface ToolGroup {
   /** For a call that started a subagent: its session, and what that session did once it was read. */
   child?: string
   branch?: Branch
+  /** The tool parts the group came from. A call inside `execute` has the part of the `execute` that ran it. */
+  parts?: string[]
+  /** Set while opencode waits for the user to allow this call. */
+  waiting?: Waiting
+  /** Run by a program in `execute`, which stores neither its output nor why it failed. */
+  inner?: boolean
+}
+
+/** A permission opencode asked the user for, as `GET /api/session/:id/permission` lists it. */
+export interface Waiting {
+  /** Which session asked: a subagent's, when its call waits. */
+  sessionId: string
+  /** What the call wants to do, as in `read`, `edit` or `bash`, and on what. */
+  action: string
+  resources: string[]
+}
+
+/** The pending permission list, as the server returns it. */
+export interface Pending {
+  sessionID?: string
+  action?: string
+  resources?: string[]
+  source?: { type?: string; id?: string }
 }
 
 /** A subagent's own session, read for the call that started it. */
@@ -37,6 +60,8 @@ export interface Branch {
   title: string
   status: Status
   requests: Request[]
+  /** What the subagent, or one it started, waits for the user to allow. */
+  waiting: Waiting[]
 }
 
 /** A session the server lists as a child of another. */
@@ -74,6 +99,8 @@ export interface Request {
   steps: Step[]
   created?: number
   ms?: number
+  /** What the request waits for the user to allow, in its own calls and in the subagents they started. */
+  waiting?: Waiting[]
 }
 
 export interface Node {
@@ -181,6 +208,7 @@ function callsOf(part: any, live: Live): Omit<ToolGroup, "count">[] {
     metadata: state?.metadata,
     ms: elapsed(part.time?.ran ?? part.time?.created, part.time?.completed),
     child: SUBAGENT_TOOLS.has(name) ? childOf(state?.metadata) : undefined,
+    parts: typeof part.id === "string" ? [part.id] : undefined,
   }
   const metadata = (own.status === "running" ? live[part.id] : undefined) ?? part.state?.metadata
   if (name !== "execute" || !Array.isArray(metadata?.toolCalls)) return [own]
@@ -191,6 +219,8 @@ function callsOf(part: any, live: Live): Omit<ToolGroup, "count">[] {
     input: call?.input,
     metadata: call?.metadata,
     child: SUBAGENT_TOOLS.has(call?.tool) ? childOf(call?.metadata) : undefined,
+    parts: own.parts,
+    inner: true,
   }))
   // A program that failed outside its calls completes with `error` set, and no call shows it.
   const failed = own.status === "error" || metadata.error === true
@@ -208,7 +238,8 @@ function groupTools(content: unknown, live: Live): ToolGroup[] {
     // Each subagent is a session of its own, so two of them are never one group.
     if (last && last.name === call.name && last.detail === call.detail && last.status === call.status && !SUBAGENT_TOOLS.has(call.name)) {
       const ms = last.ms === undefined ? call.ms : last.ms + (call.ms ?? 0)
-      Object.assign(last, call, { count: last.count + 1, ms })
+      const parts = [...new Set([...(last.parts ?? []), ...(call.parts ?? [])])]
+      Object.assign(last, call, { count: last.count + 1, ms, parts })
       continue
     }
     groups.push({ ...call, count: 1 })
@@ -303,7 +334,42 @@ export function holdForBranches(requests: Request[]): void {
 /** Where a subagent's session stands: running while its last request runs. */
 export function branchOf(child: ChildSession, requests: Request[]): Branch {
   const last = requests[requests.length - 1]
-  return { id: child.id, title: child.title ?? "", status: last ? last.status : "running", requests }
+  return { id: child.id, title: child.title ?? "", status: last ? last.status : "running", requests, waiting: last?.waiting ?? [] }
+}
+
+/** What a box waits for: its own call's permission, else the first one its subagent waits for. */
+export const waitingOf = (tool: ToolGroup): Waiting | undefined => tool.waiting ?? tool.branch?.waiting[0]
+
+/**
+ * Puts each pending permission of a session on the call that asked for it, and sums up on each request what its
+ * calls and their subagents wait for. Run it after the subagents' branches are set: a branch brings its own.
+ * A permission whose call is not found, as when it is still being written, goes on the newest request.
+ */
+export function markWaiting(requests: readonly Request[], sessionId: string, pending: readonly Pending[]): void {
+  const tools = requests.flatMap((request) => request.steps.flatMap((step) => step.tools))
+  for (const item of pending) {
+    if (typeof item?.action !== "string") continue
+    const waiting: Waiting = { sessionId: item.sessionID ?? sessionId, action: item.action, resources: Array.isArray(item.resources) ? item.resources : [] }
+    const id = item.source?.id
+    const found = id ? tools.filter((tool) => tool.parts?.includes(id)) : []
+    // Inside `execute`, the call that asks is the one still running.
+    const tool = found.findLast((tool) => tool.status === "running") ?? found[found.length - 1]
+    if (tool) tool.waiting = waiting
+    if (!tool && requests.length > 0) {
+      const last = requests[requests.length - 1]
+      last.waiting = [...(last.waiting ?? []), waiting]
+    }
+  }
+  for (const request of requests) {
+    const own = request.steps.flatMap((step) => step.tools.flatMap((tool) => (tool.waiting ? [tool.waiting] : tool.branch?.waiting ?? [])))
+    const all = [...(request.waiting ?? []), ...own]
+    request.waiting = all.length > 0 ? all : undefined
+    // A session that waits for the user has not finished, whatever its last message says.
+    if (request.waiting) {
+      request.status = "running"
+      request.outcome = undefined
+    }
+  }
 }
 
 const PAD = 16

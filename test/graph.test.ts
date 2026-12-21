@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { branchNote, compact, duration, explainRequest, explainStep, explainTool, languageOf, stepNote, tokenCells, toolSentence, toolStatusOf } from "../gui/explain"
-import { branchOf, buildRequests, holdForBranches, detailOf, layout, linkChildren, MAX_SHAPES, totalTokens } from "../gui/graph"
+import { branchNote, compact, duration, explainRequest, explainStep, explainTool, languageOf, stepNote, tokenCells, toolSentence, toolStatusOf, waitingAction, waitingBanner } from "../gui/explain"
+import { branchOf, buildRequests, holdForBranches, detailOf, layout, linkChildren, markWaiting, MAX_SHAPES, totalTokens, waitingOf } from "../gui/graph"
 import type { ToolGroup } from "../gui/graph"
 
 const brief = (tools: ToolGroup[]) => tools.map(({ name, detail, status, count }) => ({ name, detail, status, count }))
@@ -348,5 +348,94 @@ describe("subagents", () => {
   test("never fold two subagents into one box", () => {
     const twice = buildRequests([{ type: "user", id: "u", text: "x" }, { type: "assistant", id: "a", content: [1, 2].map((n) => ({ type: "tool", id: `t${n}`, name: "subagent", state: { status: "completed", input: { description: "Same" }, metadata: { sessionID: `ses_${n}` } } })) }])
     expect(twice[0].steps[0].tools.map((tool) => tool.count)).toEqual([1, 1])
+  })
+})
+
+describe("permissions", () => {
+  // As `GET /api/session/:id/permission` lists them: the call that asks is named by its tool part's id.
+  const ask = (sessionID: string, id: string, action = "read", resources = [".env"]) => ({ id: `per_${id}`, sessionID, action, resources, save: ["*"], source: { type: "tool", messageID: "m", id } })
+  const waitingSession = () =>
+    buildRequests([
+      { type: "user", id: "u1", text: "Read the env", time: { created: 0 } },
+      { type: "assistant", id: "a1", time: { created: 0 }, content: [
+        { type: "tool", id: "p1", name: "read", state: { status: "completed", input: { path: "a.txt" } } },
+        { type: "tool", id: "p8", name: "read", state: { status: "running", input: { path: ".env" } } },
+      ] },
+      // opencode writes no idle message while it waits, but an older session could end on one.
+      { type: "idle", id: "i1", outcome: "succeeded" },
+    ])
+
+  test("mark the call that asked, the step and the request, and keep the request running", () => {
+    const requests = waitingSession()
+    markWaiting(requests, "ses_p", [ask("ses_p", "p8")])
+    const [first, second] = requests[0].steps[0].tools
+    expect(first.waiting).toBeUndefined()
+    expect(second.waiting).toEqual({ sessionId: "ses_p", action: "read", resources: [".env"] })
+    expect(requests[0].waiting).toHaveLength(1)
+    expect(requests[0].status).toBe("running")
+    expect(requests[0].outcome).toBeUndefined()
+  })
+
+  test("nothing pending changes nothing", () => {
+    const requests = waitingSession()
+    markWaiting(requests, "ses_p", [])
+    expect(requests[0].waiting).toBeUndefined()
+    expect(requests[0].status).toBe("ok")
+  })
+
+  test("a call inside execute: the one still running waits", () => {
+    const requests = buildRequests([
+      { type: "user", id: "u1", text: "x" },
+      { type: "assistant", id: "a1", content: [{ type: "tool", id: "e1", name: "execute", state: { status: "running", input: { code: "" }, metadata: { toolCalls: [
+        { tool: "read", status: "completed", input: { path: "a.txt" } },
+        { tool: "read", status: "running", input: { path: ".env" } },
+      ] } } }] },
+    ])
+    markWaiting(requests, "s", [ask("s", "e1")])
+    const tools = requests[0].steps[0].tools
+    expect(tools.map((tool) => Boolean(tool.waiting))).toEqual([false, true])
+  })
+
+  test("a permission whose call is not found still waits on the request", () => {
+    const requests = waitingSession()
+    markWaiting(requests, "s", [{ sessionID: "s", action: "bash", resources: ["ls"] }])
+    expect(requests[0].steps[0].tools.some((tool) => tool.waiting)).toBe(false)
+    expect(requests[0].waiting?.[0].action).toBe("bash")
+  })
+
+  test("a subagent that waits makes its call and the parent's request wait", () => {
+    const child = waitingSession()
+    markWaiting(child, "ses_c", [ask("ses_c", "p8")])
+    const parent = buildRequests([
+      { type: "user", id: "u", text: "x" },
+      { type: "assistant", id: "a", finish: "tool-calls", content: [{ type: "tool", id: "t", name: "subagent", state: { status: "completed", input: { agent: "explore", prompt: "p" }, metadata: { sessionID: "ses_c" } } }] },
+      { type: "idle", id: "i", outcome: "succeeded" },
+    ])
+    const call = parent[0].steps[0].tools[0]
+    call.branch = branchOf({ id: "ses_c" }, child)
+    holdForBranches(parent)
+    markWaiting(parent, "ses_p", [])
+    expect(waitingOf(call)?.sessionId).toBe("ses_c")
+    expect(parent[0].waiting?.[0].sessionId).toBe("ses_c")
+    expect(parent[0].status).toBe("running")
+    expect(waitingBanner(parent[0].waiting![0], "ses_p", "pt")).toBe("O subagente aguarda sua permissão: ler .env")
+    expect(waitingBanner(parent[0].waiting![0], "ses_c", "en")).toBe("Waiting for your permission: read .env")
+    expect(explainTool(call, "pt").waiting).toContain("O subagente está esperando você permitir ler .env.")
+    expect(explainRequest(parent[0], "pt").waiting).toContain("Responda o pedido na conversa")
+  })
+
+  test("name actions in words, and an unknown one as it is", () => {
+    expect(waitingAction({ sessionId: "s", action: "bash", resources: ["git push"] }, "pt")).toBe("rodar git push")
+    expect(waitingAction({ sessionId: "s", action: "external_directory", resources: ["C:/x/*"] }, "en")).toBe("work outside the project, in C:/x/*")
+    expect(waitingAction({ sessionId: "s", action: "mcp_tool", resources: ["*"] }, "en")).toBe("mcp_tool")
+  })
+
+  test("say why a call failed when the user declined it, a rule blocked it, or execute does not tell", () => {
+    const failed = (error: unknown) => buildRequests([{ type: "user", id: "u", text: "x" }, { type: "assistant", id: "a", content: [{ type: "tool", id: "t", name: "read", state: { status: "error", input: { path: ".env" }, error } }] }])[0].steps[0].tools[0]
+    expect(explainTool(failed({ type: "aborted", message: "The user declined this tool call" }), "pt").summary).toContain("Você negou esta chamada")
+    expect(explainTool(failed({ message: "Permission denied: read" }), "en").summary).toContain("A permission rule")
+    expect(explainTool(failed({ message: "ENOENT" }), "en").summary).not.toContain("permission")
+    const inner = buildRequests([{ type: "user", id: "u", text: "x" }, { type: "assistant", id: "a", content: [{ type: "tool", id: "e", name: "execute", state: { status: "completed", metadata: { toolCalls: [{ tool: "read", status: "error", input: { path: ".env" } }] } } }] }])[0].steps[0].tools[0]
+    expect(explainTool(inner, "pt").summary).toContain("O opencode não grava por que")
   })
 })

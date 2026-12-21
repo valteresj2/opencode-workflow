@@ -11,6 +11,9 @@ the tools each step called.
 - Clicking a box opens a popup with what it did or is doing: the command, output, change or error, when stored.
 - A subagent's box follows its own session: it runs while the subagent works, and its popup says what the subagent
   did, what it answered and what it spent. **Open the subagent's workflow** draws that session; **Back** returns.
+- While opencode waits for you to allow something, a yellow line above the graph says what, and the call that asked,
+  its step, and the subagent that started it get a lock. The popup of a call you declined, or that a permission rule
+  blocked, says so.
 - Texts are in Portuguese when the app is, else in English.
 
 The plugin only reads what the session stored. It makes no model calls and asks for no capabilities.
