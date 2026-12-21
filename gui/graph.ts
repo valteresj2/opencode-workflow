@@ -26,7 +26,27 @@ export interface ToolGroup {
   metadata?: any
   /** How long the calls took together. */
   ms?: number
+  /** For a call that started a subagent: its session, and what that session did once it was read. */
+  child?: string
+  branch?: Branch
 }
+
+/** A subagent's own session, read for the call that started it. */
+export interface Branch {
+  id: string
+  title: string
+  status: Status
+  requests: Request[]
+}
+
+/** A session the server lists as a child of another. */
+export interface ChildSession {
+  id: string
+  title?: string
+}
+
+/** The tools that start a subagent: `subagent` (`task` in older versions), and `agent()` inside `execute`. */
+export const SUBAGENT_TOOLS = new Set(["subagent", "task", "agent"])
 
 export interface Step {
   id: string
@@ -140,7 +160,7 @@ export function detailOf(input: any): string {
   if (!input || typeof input !== "object") return ""
   const text = (...keys: string[]) => keys.map((key) => input[key]).find((value) => typeof value === "string" && value.trim() !== "")
   const file = text("filePath", "path")
-  const found = text("command", "pattern", "url", "query") ?? (file && basename(file)) ?? text("description", "name", "id")
+  const found = text("command", "pattern", "url", "query") ?? (file && basename(file)) ?? text("description", "label", "name", "id")
   return found ? found.trim().replace(/\s+/g, " ").slice(0, DETAIL_MAX) : ""
 }
 
@@ -160,6 +180,7 @@ function callsOf(part: any, live: Live): Omit<ToolGroup, "count">[] {
     error: errorOf(state?.error),
     metadata: state?.metadata,
     ms: elapsed(part.time?.ran ?? part.time?.created, part.time?.completed),
+    child: SUBAGENT_TOOLS.has(name) ? childOf(state?.metadata) : undefined,
   }
   const metadata = (own.status === "running" ? live[part.id] : undefined) ?? part.state?.metadata
   if (name !== "execute" || !Array.isArray(metadata?.toolCalls)) return [own]
@@ -169,6 +190,7 @@ function callsOf(part: any, live: Live): Omit<ToolGroup, "count">[] {
     status: toolStatus(call),
     input: call?.input,
     metadata: call?.metadata,
+    child: SUBAGENT_TOOLS.has(call?.tool) ? childOf(call?.metadata) : undefined,
   }))
   // A program that failed outside its calls completes with `error` set, and no call shows it.
   const failed = own.status === "error" || metadata.error === true
@@ -176,12 +198,15 @@ function callsOf(part: any, live: Live): Omit<ToolGroup, "count">[] {
   return inner.length === 0 ? [own] : inner
 }
 
+const childOf = (metadata: any) => (typeof metadata?.sessionID === "string" && metadata.sessionID !== "" ? metadata.sessionID : undefined)
+
 function groupTools(content: unknown, live: Live): ToolGroup[] {
   const groups: ToolGroup[] = []
   if (!Array.isArray(content)) return groups
   for (const call of content.filter((part) => part?.type === "tool").flatMap((part) => callsOf(part, live))) {
     const last = groups[groups.length - 1]
-    if (last && last.name === call.name && last.detail === call.detail && last.status === call.status) {
+    // Each subagent is a session of its own, so two of them are never one group.
+    if (last && last.name === call.name && last.detail === call.detail && last.status === call.status && !SUBAGENT_TOOLS.has(call.name)) {
       const ms = last.ms === undefined ? call.ms : last.ms + (call.ms ?? 0)
       Object.assign(last, call, { count: last.count + 1, ms })
       continue
@@ -242,6 +267,43 @@ export function buildRequests(messages: readonly Message[], live: Live = {}): Re
     else if (index < requests.length - 1) request.status = "ok"
   })
   return requests
+}
+
+/**
+ * Gives each call that started a subagent the id of its session. A `subagent` call stores it; `agent()` inside
+ * `execute` does not, so its session is found by the label it was given, which becomes the session's title, else
+ * by order: the children are listed oldest first, as their calls were made.
+ */
+export function linkChildren(requests: readonly Request[], children: readonly ChildSession[]): void {
+  const calls = requests.flatMap((request) => request.steps.flatMap((step) => step.tools)).filter((tool) => SUBAGENT_TOOLS.has(tool.name))
+  const known = new Set(calls.flatMap((tool) => (tool.child ? [tool.child] : [])))
+  const free = children.filter((child) => !known.has(child.id))
+  const take = (index: number) => (index === -1 ? undefined : free.splice(index, 1)[0]?.id)
+  for (const tool of calls.filter((tool) => !tool.child)) {
+    const label = typeof tool.input?.label === "string" ? tool.input.label : undefined
+    // A call still being written has not started its session.
+    if (tool.status === "running" && !tool.input) continue
+    tool.child = take(label ? free.findIndex((child) => child.title === label) : -1) ?? take(free.length > 0 ? 0 : -1)
+  }
+}
+
+/**
+ * A request is not over while a subagent it started still works: the session goes idle after starting one, and
+ * goes on when its answer comes back.
+ */
+export function holdForBranches(requests: Request[]): void {
+  for (const request of requests) {
+    const waiting = request.steps.some((step) => step.tools.some((tool) => tool.branch?.status === "running"))
+    if (!waiting) continue
+    request.status = "running"
+    request.outcome = undefined
+  }
+}
+
+/** Where a subagent's session stands: running while its last request runs. */
+export function branchOf(child: ChildSession, requests: Request[]): Branch {
+  const last = requests[requests.length - 1]
+  return { id: child.id, title: child.title ?? "", status: last ? last.status : "running", requests }
 }
 
 const PAD = 16

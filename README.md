@@ -9,6 +9,8 @@ the tools each step called.
 - Blue is running, red failed, and a green icon is done.
 - Requests and steps show their input, output, cache read and cache write tokens, and how long they took.
 - Clicking a box opens a popup with what it did or is doing: the command, output, change or error, when stored.
+- A subagent's box follows its own session: it runs while the subagent works, and its popup says what the subagent
+  did, what it answered and what it spent. **Open the subagent's workflow** draws that session; **Back** returns.
 - Texts are in Portuguese when the app is, else in English.
 
 The plugin only reads what the session stored. It makes no model calls and asks for no capabilities.
@@ -46,7 +48,8 @@ opencode-desktop --plugin-dir /absolute/path/to/opencode-workflow/gui --plugin-h
   duration.
 - It reads the newest 200 messages, so very old requests of a long session are not listed.
 - A very large request is cut short, and says so.
-- A subagent appears as the tool call that started it, not as a branch.
+- `agent()` inside `execute` does not store which session it started, so the plugin matches it by its `label`, else by
+  the order the sessions were created.
 - Popups show full commands and outputs. Mind that when sharing your screen.
 
 ## Development

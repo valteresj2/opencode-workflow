@@ -1,7 +1,7 @@
 // Says in words what each box of a workflow did or is doing. Pure, like graph.ts.
 // Everything comes from what the session stored: no model is asked.
-import { totalTokens } from "./graph"
-import type { Request, Status, Step, Tokens, ToolGroup } from "./graph"
+import { SUBAGENT_TOOLS, totalTokens } from "./graph"
+import type { Branch, Request, Status, Step, Tokens, ToolGroup } from "./graph"
 
 export type Language = "en" | "pt"
 /** The app's ids for Portuguese are `br` and, in other builds, `pt` or `pt-BR`. */
@@ -69,7 +69,7 @@ const VERBS: Record<Language, Record<string, Verbs>> = {
 }
 
 /** The same tool under the names older and newer versions give it. */
-const ALIAS: Record<string, string> = { bash: "shell", task: "subagent", apply_patch: "patch", multiedit: "edit" }
+const ALIAS: Record<string, string> = { bash: "shell", task: "subagent", agent: "subagent", apply_patch: "patch", multiedit: "edit" }
 
 const WORDS = {
   en: {
@@ -81,6 +81,7 @@ const WORDS = {
     stepTools: ["The model called 1 tool in this step", "The model called {n} tools in this step"], stepRunning: "The model is working on this step", stepAnswer: "The model answered without calling any tool",
     stepFailed: "This step stopped with an error", requestOk: "Finished", requestRunning: "Still working", requestFailed: "Ended before finishing",
     steps: ["1 step", "{n} steps"], calls: ["1 tool call", "{n} tool calls"], stepTokens: "Tokens of this step", toolTokens: "Tokens of the whole step, as calls are not counted one by one", requestTokens: "Tokens of all steps", reasoning: "{n} of the output went to reasoning", noText: "(no prompt text)",
+    branchTokens: "Tokens of the subagent, all its steps", branchDid: "What the subagent did", branchAnswer: "The subagent's answer", branchSteps: "The subagent took {a} and made {b}", branchWaiting: "Its session has not been found yet", openBranch: "Open the subagent's workflow", back: "Back", subagentOf: "Subagent: {x}", agentKind: "{x} agent",
     of: "Previous request", next: "Next request", position: "Request {a} of {n}", following: "Following", loading: "Loading the session…", empty: "No requests in this session yet.",
     more: "+{n} more", cut: "{n} steps, drawing cut short", gone: "This box is no longer in the graph.", hint: "Click a box to see what it did.",
   },
@@ -93,6 +94,7 @@ const WORDS = {
     stepTools: ["O modelo chamou 1 ferramenta nesta etapa", "O modelo chamou {n} ferramentas nesta etapa"], stepRunning: "O modelo está trabalhando nesta etapa", stepAnswer: "O modelo respondeu sem chamar ferramentas",
     stepFailed: "Esta etapa parou com um erro", requestOk: "Terminou", requestRunning: "Ainda está trabalhando", requestFailed: "Parou antes de terminar",
     steps: ["1 etapa", "{n} etapas"], calls: ["1 chamada de ferramenta", "{n} chamadas de ferramentas"], stepTokens: "Tokens desta etapa", toolTokens: "Tokens da etapa inteira, pois não são contados por ferramenta", requestTokens: "Tokens de todas as etapas", reasoning: "{n} do output foram de raciocínio", noText: "(pedido sem texto)",
+    branchTokens: "Tokens do subagente, em todas as etapas", branchDid: "O que o subagente fez", branchAnswer: "Resposta do subagente", branchSteps: "O subagente fez {a} e {b}", branchWaiting: "A sessão dele ainda não foi encontrada", openBranch: "Abrir o fluxo do subagente", back: "Voltar", subagentOf: "Subagente: {x}", agentKind: "agente {x}",
     of: "Pedido anterior", next: "Próximo pedido", position: "Pedido {a} de {n}", following: "Acompanhando", loading: "Carregando a sessão…", empty: "Esta sessão ainda não tem pedidos.",
     more: "+{n} outras", cut: "{n} etapas, desenho cortado", gone: "Esta caixa não está mais no grafo.", hint: "Clique em uma caixa para ver o que ela fez.",
   },
@@ -177,6 +179,37 @@ function tokensFact(label: string, counts: Tokens | undefined, language: Languag
   return { label, counts, note: counts.reasoning > 0 ? `${fill(WORDS[language].reasoning, { n: count(counts.reasoning, language) })}.` : undefined }
 }
 
+/** The second line of a subagent's box: its kind and how far it got. */
+export function branchNote(tool: ToolGroup, language: Language): string {
+  const words = WORDS[language]
+  const kind = typeof tool.input?.agent === "string" ? tool.input.agent : ""
+  const steps = tool.branch ? tool.branch.requests.reduce((sum, request) => sum + request.steps.length, 0) : 0
+  return [kind, tool.branch ? plural(words.steps, steps) : "", tool.detail].filter(Boolean).join(" · ")
+}
+
+/** A subagent's status is its session's, since the call that started it returns at once. */
+export const toolStatusOf = (tool: ToolGroup): Status => tool.branch?.status ?? tool.status
+
+function explainBranch(tool: ToolGroup, branch: Branch | undefined, language: Language): Pick<Explanation, "facts" | "tokens" | "sections"> {
+  const words = WORDS[language]
+  if (!branch) return { facts: [words.branchWaiting], sections: [] }
+  const steps = branch.requests.flatMap((request) => request.steps)
+  const calls = steps.reduce((sum, step) => sum + callCount(step), 0)
+  const first = branch.requests[0]?.created
+  const last = branch.requests[branch.requests.length - 1]
+  const ended = last && last.status !== "running" && last.created !== undefined && last.ms !== undefined ? last.created + last.ms : undefined
+  const sections: Section[] = []
+  const did = steps.flatMap((step) => step.tools)
+  if (did.length > 0) sections.push({ label: words.branchDid, text: did.slice(0, 40).map((call) => `- ${escape(listed(call, language))}`).join("\n"), kind: "markdown" })
+  const answer = [...steps].reverse().find((step) => step.final && step.text)
+  if (answer) sections.push({ label: words.branchAnswer, text: head(answer.text), kind: "markdown" })
+  return {
+    facts: [fill(words.branchSteps, { a: plural(words.steps, steps.length), b: plural(words.calls, calls) }), duration(first !== undefined && ended !== undefined ? ended - first : undefined, language)].filter(Boolean),
+    tokens: tokensFact(words.branchTokens, totalTokens(steps), language),
+    sections,
+  }
+}
+
 export function explainTool(tool: ToolGroup, language: Language, step?: Step): Explanation {
   const words = WORDS[language]
   const input = tool.input && typeof tool.input === "object" ? tool.input : {}
@@ -194,8 +227,22 @@ export function explainTool(tool: ToolGroup, language: Language, step?: Step): E
   add(words.task, input.prompt, "markdown")
   if (Array.isArray(input.questions)) add(words.question, input.questions.map((item: any) => item?.question).filter(string).join("\n\n"), "markdown")
   add(words.change, typeof tool.metadata?.diff === "string" ? withoutHeader(tool.metadata.diff) : input.patchText, "code")
-  // What an edit answers only repeats that it worked: the change above says more.
-  if (!tool.metadata?.diff) add(words.output, tool.output, "code", tail)
+  // What an edit answers only repeats that it worked: the change above says more. A subagent's call only answers
+  // that it started; the subagent's own answer is shown instead.
+  if (!tool.metadata?.diff && !SUBAGENT_TOOLS.has(tool.name)) add(words.output, tool.output, "code", tail)
+  const kind = typeof input.agent === "string" ? ` · ${fill(words.agentKind, { x: input.agent })}` : ""
+  if (SUBAGENT_TOOLS.has(tool.name)) {
+    const branch = explainBranch(tool, tool.branch, language)
+    const status = toolStatusOf(tool)
+    return {
+      title: `${tool.name}${kind}`,
+      status,
+      summary: `${toolSentence({ ...tool, status }, language)}.`,
+      facts: branch.facts,
+      tokens: branch.tokens,
+      sections: [...sections, ...branch.sections],
+    }
+  }
   return {
     title: tool.name,
     status: tool.status,

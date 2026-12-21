@@ -1,6 +1,7 @@
 import plugin from "@opencode/plugin"
 import ui from "@opencode/ui"
 import {
+  branchNote,
   compact,
   count,
   duration,
@@ -14,11 +15,12 @@ import {
   stepNote,
   tokenCells,
   toolNote,
+  toolStatusOf,
   wordsOf,
 } from "./explain"
 import type { Explanation, Section } from "./explain"
-import { buildRequests, layout, totalTokens } from "./graph"
-import type { Graph, Live, Node, Request, Status, Tokens } from "./graph"
+import { branchOf, buildRequests, holdForBranches, layout, linkChildren, SUBAGENT_TOOLS, totalTokens } from "./graph"
+import type { ChildSession, Graph, Live, Node, Request, Status, Tokens } from "./graph"
 
 const PANEL = "graph"
 /** One page of the newest messages: enough for the latest requests of a long session. */
@@ -51,11 +53,14 @@ const toolIcon: Record<string, IconName> = {
   skill: "graduation-cap",
   subagent: "fork",
   task: "fork",
+  agent: "fork",
   todowrite: "checklist",
 }
 
 /** Which box a popover explains. It is looked up again at each render, so an open popover follows a running call. */
 interface Target {
+  /** The session whose panel it is, and the one drawn, which is a subagent's when the panel opened one. */
+  root: string
   sessionId: string
   request: string
   step?: string
@@ -73,6 +78,8 @@ export default plugin.defineWindow((ctx) => {
   const events: Record<string, number> = {}
   /** The request shown in each session. Unset follows the newest one. */
   const picked: Record<string, string | undefined> = {}
+  /** The subagents opened in each panel, outermost first. Empty shows the session itself. */
+  const opened: Record<string, ChildSession[]> = {}
 
   /** What running calls reported: it is never stored, so reading the messages again would not show it. */
   const live: Live = {}
@@ -101,8 +108,43 @@ export default plugin.defineWindow((ctx) => {
     const version = (events[sessionId] ?? 0) + (events["*"] ?? 0)
     return Server.Resource(`/api/session/${Server.EncodeUri(sessionId)}/message?limit=${PAGE}&order=desc`, version)
   }
-  // The server answers newest first.
-  const requestsOf = (messages: any[]) => buildRequests(messages.slice().reverse(), live)
+  /** The sessions a session started, oldest first. A new one also brings an event of the session that started it. */
+  function children(sessionId: string) {
+    const version = (events[sessionId] ?? 0) + (events["*"] ?? 0)
+    return Server.Resource(`/api/session?parentID=${Server.EncodeUri(sessionId)}&order=asc&limit=${PAGE}`, version)
+  }
+
+  const listOf = (json: any): any[] => (Array.isArray(json) ? json : Array.isArray(json?.data) ? json.data : Array.isArray(json?.data?.items) ? json.data.items : [])
+
+  /**
+   * A session's requests, each subagent call with its session read too. `versions` lists what was read, so a memo
+   * built from it is rebuilt when any of those reads changes.
+   */
+  function readSession(sessionId: string) {
+    const read = load(sessionId)
+    const versions = [`${sessionId}:${read.generation}:${read.status}`]
+    const messages = read.json?.data
+    if (!Array.isArray(messages)) return { read, versions, requests: undefined }
+    // The server answers newest first.
+    const requests = buildRequests(messages.slice().reverse(), live)
+    const calls = requests.flatMap((request) => request.steps.flatMap((step) => step.tools)).filter((tool) => SUBAGENT_TOOLS.has(tool.name))
+    if (calls.length > 0) {
+      const kids = children(sessionId)
+      versions.push(`kids:${kids.generation}`)
+      const list: ChildSession[] = listOf(kids.json).flatMap((item) => (typeof item?.id === "string" ? [{ id: item.id, title: typeof item.title === "string" ? item.title : undefined }] : []))
+      linkChildren(requests, list)
+      for (const tool of calls) {
+        const child = list.find((item) => item.id === tool.child) ?? (tool.child ? { id: tool.child } : undefined)
+        if (!child) continue
+        const inner = load(child.id)
+        versions.push(`${child.id}:${inner.generation}`)
+        const data = inner.json?.data
+        if (Array.isArray(data)) tool.branch = branchOf(child, buildRequests(data.slice().reverse(), live))
+      }
+      holdForBranches(requests)
+    }
+    return { read, versions, requests }
+  }
 
   ctx.AddPopover<Target>({
     id: DETAILS,
@@ -111,10 +153,27 @@ export default plugin.defineWindow((ctx) => {
     render: (_view, props) => {
       const target = props.data
       if (!target) return null
-      const messages = load(target.sessionId).json?.data
-      const request = Array.isArray(messages) ? requestsOf(messages).find((item) => item.id === target.request) : undefined
+      const request = readSession(target.sessionId).requests?.find((item) => item.id === target.request)
       const found = request && explain(request, target)
-      return card(found ? details(found) : [ui.text(wordsOf(language()).gone, { size: 12, color: "text-weak" })])
+      if (!found) return card([ui.text(wordsOf(language()).gone, { size: 12, color: "text-weak" })])
+      const tool = target.step === undefined || target.tool === undefined ? undefined : request.steps.find((step) => step.id === target.step)?.tools[target.tool]
+      const branch = tool?.branch
+      const enter = branch
+        ? ui.button({
+            key: "workflow-open-branch",
+            text: wordsOf(language()).openBranch,
+            icon: "fork",
+            size: "small",
+            onPress: _view.Handler(() => {
+              opened[target.root] = [...(opened[target.root] ?? []), { id: branch.id, title: branch.title || tool.detail }]
+              Popover.Close()
+              changed.Fire()
+            }),
+          })
+        : null
+      // Above the sections, which can be long enough to scroll it out of sight.
+      const parts = details(found)
+      return card([...parts.slice(0, 2), enter, ...parts.slice(2)])
     },
   })
 
@@ -152,15 +211,33 @@ export default plugin.defineWindow((ctx) => {
     icon: "branch",
     description: "Each request as a graph of steps and tool calls",
     render: (view, props) => {
-      const sessionId = props.sessionId
-      const read = load(sessionId)
-      const key = `${sessionId}:${read.generation}:${read.status}:${picked[sessionId] ?? ""}:${progress}:${Math.round(props.width)}:${language()}`
+      const root = props.sessionId
+      const trail = opened[root] ?? []
+      const inside = trail[trail.length - 1]
+      const sessionId = inside?.id ?? root
+      const session = readSession(sessionId)
+      const read = session.read
+      const key = `${session.versions.join(",")}:${trail.map((item) => item.id).join(">")}:${picked[sessionId] ?? ""}:${progress}:${Math.round(props.width)}:${language()}`
       const words = wordsOf(language())
+      const back = inside
+        ? ui.row({ w: "full", px: 12, py: 6, gap: 8, align: "center", fill: "surface-1" }, [
+            ui.button({
+              key: "workflow-back",
+              text: `‹ ${words.back}`,
+              size: "small",
+              onPress: view.Handler(() => {
+                opened[root] = trail.slice(0, -1)
+                changed.Fire()
+              }),
+            }),
+            ui.icon("fork", { size: 14, color: "icon-weak" }),
+            ui.text(fill(words.subagentOf, { x: inside.title || inside.id }), { grow: 1, shrink: true, size: 12, weight: "medium", truncate: true, color: "text-strong" }),
+          ])
+        : null
       return view.Memo("workflow", key, () => {
-        const messages = read.json?.data
-        if (!Array.isArray(messages)) return notice(read.error ?? words.loading)
-        const requests = requestsOf(messages)
-        if (requests.length === 0) return notice(words.empty)
+        const requests = session.requests
+        if (!requests) return ui.col({ w: "full" }, [back, notice(read.error ?? words.loading)])
+        if (requests.length === 0) return ui.col({ w: "full" }, [back, notice(words.empty)])
         const found = requests.findIndex((request) => request.id === picked[sessionId])
         const index = found === -1 ? requests.length - 1 : found
         const pick = (next: number) =>
@@ -170,6 +247,8 @@ export default plugin.defineWindow((ctx) => {
             changed.Fire()
           })
         return ui.col({ w: "full", h: "full", fill: "bg-base" }, [
+          back,
+          back ? ui.divider() : null,
           ui.row({ w: "full", px: 12, py: 8, gap: 8, align: "center" }, [
             ui.button({ key: "workflow-previous", text: "‹", label: words.of, size: "small", disabled: index === 0, onPress: pick(index - 1) }),
             ui.text(fill(words.position, { a: index + 1, n: requests.length }), { size: 12, color: "text-weak" }),
@@ -185,7 +264,7 @@ export default plugin.defineWindow((ctx) => {
             found === -1 ? ui.text(words.following, { size: 12, color: "status-info" }) : null,
           ]),
           ui.divider(),
-          ui.col({ w: "full", grow: 1, scrollY: true, scrollX: true }, [draw(layout(requests[index], props.width), requests[index], sessionId)]),
+          ui.col({ w: "full", grow: 1, scrollY: true, scrollX: true }, [draw(layout(requests[index], props.width), requests[index], sessionId, root)]),
           ui.divider(),
           ui.row({ w: "full", px: 14, py: 6 }, [ui.text(words.hint, { size: 11, color: "text-weaker" })]),
         ])
@@ -197,20 +276,20 @@ export default plugin.defineWindow((ctx) => {
     return ui.col({ w: "full", pad: 16 }, [ui.text(text, { size: 12, color: "text-weak" })])
   }
 
-  function draw(graph: Graph, request: Request, sessionId: string) {
+  function draw(graph: Graph, request: Request, sessionId: string, root: string) {
     return ui.canvas(
       {
         w: graph.width,
         h: graph.height,
         shapes: graph.edges.map((edge): CanvasOp => ({ kind: "polyline", points: edge.points, color: "border-strong", width: 1 })),
       },
-      graph.nodes.map((node) => box(node, request, sessionId)),
+      graph.nodes.map((node) => box(node, request, sessionId, root)),
     )
   }
 
   const mark = (status: Status) => ui.icon(statusIcon[status], { size: 14, color: ink[status], spin: status === "running" })
 
-  function box(node: Node, request: Request, sessionId: string) {
+  function box(node: Node, request: Request, sessionId: string, root: string) {
     const words = wordsOf(language())
     const pin = { left: node.x, top: node.y }
     const step = node.step === undefined ? undefined : request.steps[node.step]
@@ -223,7 +302,9 @@ export default plugin.defineWindow((ctx) => {
         ui.text(word, { size: 11, weight: "medium", color: ink[node.status] }),
       ])
     }
-    const target: Target = { sessionId, request: request.id, step: step?.id, tool: node.tool }
+    const target: Target = { root, sessionId, request: request.id, step: step?.id, tool: node.tool }
+    // The call that started a subagent returns at once: its box shows how the subagent's own session is doing.
+    const status = tool ? toolStatusOf(tool) : node.status
     const key = ["workflow", request.id, step?.id, node.tool].filter((part) => part !== undefined).join(":")
     const press = () => Popover.Toggle({ id: DETAILS, anchorKey: key, triggerKey: key, side: "left", align: "center", gap: 8, data: target })
     const frame = { key, pin, w: node.w, h: node.h, px: 10, gap: 8, align: "center", radius: 8, clip: true, role: "button", focusable: true, onPress: press } as const
@@ -235,19 +316,19 @@ export default plugin.defineWindow((ctx) => {
       ])
     }
     const title = tool ? (tool.count > 1 ? `${tool.name} ×${tool.count}` : tool.name) : node.label
-    const note = tool ? toolNote(tool, language()) : step ? stepNote(step, language()) : requestFacts(request, language()).join(" · ")
-    const time = duration(tool ? tool.ms : step?.ms, language())
+    const note = tool ? (SUBAGENT_TOOLS.has(tool.name) ? branchNote(tool, language()) : toolNote(tool, language())) : step ? stepNote(step, language()) : requestFacts(request, language()).join(" · ")
+    const time = duration(tool ? (tool.branch ? undefined : tool.ms) : step?.ms, language())
     const isRequest = node.kind === "request"
     return ui.row(
       {
         ...frame,
-        label: `${title}, ${statusWord(node.status, language())}`,
-        fill: isRequest ? "accent-subtle" : tint[node.status],
+        label: `${title}, ${statusWord(status, language())}`,
+        fill: isRequest ? "accent-subtle" : tint[status],
         hover: "surface-hover",
-        border: node.status === "ok" ? "border-base" : ink[node.status],
+        border: status === "ok" ? "border-base" : ink[status],
       },
       [
-        tool ? ui.icon(toolIcon[tool.name] ?? "cube", { size: 14, color: ink[node.status] }) : isRequest ? ui.icon("speech-bubble", { size: 16, color: "icon-strong" }) : mark(node.status),
+        tool ? ui.icon(toolIcon[tool.name] ?? "cube", { size: 14, color: ink[status] }) : isRequest ? ui.icon("speech-bubble", { size: 16, color: "icon-strong" }) : mark(node.status),
         ui.col({ grow: 1, shrink: true, gap: 1 }, [
           ui.row({ w: "full", gap: 6, align: "center" }, [
             ui.text(title, { grow: 1, shrink: true, size: 12, weight: isRequest ? "semibold" : "medium", truncate: true, color: "text-strong" }),
@@ -256,7 +337,7 @@ export default plugin.defineWindow((ctx) => {
           note ? ui.text(note, { w: "full", size: 11, mono: Boolean(tool), truncate: true, color: isRequest ? "text-base" : "text-weak" }) : null,
           tool ? null : tokenRow(isRequest ? totalTokens(request.steps) : step?.tokens, (value) => compact(value, language()), isRequest ? "text-base" : "text-weak"),
         ]),
-        (tool && node.status === "running") || isRequest ? mark(node.status) : null,
+        (tool && status === "running") || isRequest ? mark(status) : tool?.branch ? ui.icon("chevron-right", { size: 12, color: "icon-weak" }) : null,
       ],
     )
   }

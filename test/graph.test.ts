@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { compact, duration, explainRequest, explainStep, explainTool, languageOf, stepNote, tokenCells, toolSentence } from "../gui/explain"
-import { buildRequests, detailOf, layout, MAX_SHAPES, totalTokens } from "../gui/graph"
+import { branchNote, compact, duration, explainRequest, explainStep, explainTool, languageOf, stepNote, tokenCells, toolSentence, toolStatusOf } from "../gui/explain"
+import { branchOf, buildRequests, holdForBranches, detailOf, layout, linkChildren, MAX_SHAPES, totalTokens } from "../gui/graph"
 import type { ToolGroup } from "../gui/graph"
 
 const brief = (tools: ToolGroup[]) => tools.map(({ name, detail, status, count }) => ({ name, detail, status, count }))
@@ -259,5 +259,94 @@ describe("explanations", () => {
   test("formats times and picks the language", () => {
     expect([undefined, 40, 59_700, 3_720_000].map((ms) => duration(ms, "en"))).toEqual(["", "40 ms", "1 min 0 s", "1 h 2 min"])
     expect(["br", "pt-BR", "en", "de"].map(languageOf)).toEqual(["pt", "pt", "en", "en"])
+  })
+})
+
+describe("subagents", () => {
+  // As OpenCode stores them: a `subagent` call keeps its session's id and returns while the session still runs.
+  const parent = buildRequests([
+    { type: "user", id: "u1", text: "Find the greeting", time: { created: 0 } },
+    {
+      type: "assistant",
+      id: "a1",
+      finish: "tool-calls",
+      time: { created: 0, completed: 1500 },
+      content: [
+        { type: "tool", id: "t1", name: "subagent", state: { status: "completed", input: { agent: "explore", description: "Find the greeting", prompt: "Look in a.txt" }, metadata: { sessionID: "ses_child1", status: "running" } } },
+        { type: "tool", id: "t2", name: "subagent", state: { status: "completed", input: { agent: "general", description: "Find the greeting", prompt: "Again" }, metadata: { sessionID: "ses_child2" } } },
+        {
+          type: "tool",
+          id: "t3",
+          name: "execute",
+          state: {
+            status: "completed",
+            input: { code: "await agent(...)" },
+            metadata: { toolCalls: [
+              { tool: "agent", status: "completed", input: { prompt: "first", agent: "explore" } },
+              { tool: "agent", status: "completed", input: { prompt: "second", label: "reader", agent: "explore" } },
+            ] },
+          },
+        },
+      ],
+    },
+  ])
+  const calls = parent[0].steps[0].tools
+  const child = buildRequests([
+    { type: "user", id: "c-u", text: "Look in a.txt", time: { created: 2000 } },
+    { type: "assistant", id: "c-a", finish: "tool-calls", time: { created: 2000, completed: 3000 }, tokens: { input: 100, output: 10, cache: { read: 50, write: 0 } }, content: [{ type: "tool", id: "c-t", name: "read", state: { status: "completed", input: { path: "a.txt" } } }] },
+    { type: "assistant", id: "c-b", finish: "stop", time: { created: 3000, completed: 4500 }, tokens: { input: 20, output: 5, cache: { read: 150, write: 0 } }, content: [{ type: "text", text: "The greeting is in a.txt." }] },
+    { type: "idle", id: "c-i", outcome: "succeeded" },
+  ])
+
+  test("link each call to its session: stored, else by label, else by order", () => {
+    expect(calls.map((tool) => tool.name)).toEqual(["subagent", "subagent", "agent", "agent"])
+    expect(calls[2].detail).toBe("")
+    expect(calls[3].detail).toBe("reader")
+    // The labelled child was made last, yet the label finds it; the other takes the oldest one left.
+    linkChildren(parent, [{ id: "ses_child1", title: "Find the greeting" }, { id: "ses_child2" }, { id: "ses_first", title: "first" }, { id: "ses_reader", title: "reader" }])
+    expect(calls.map((tool) => tool.child)).toEqual(["ses_child1", "ses_child2", "ses_first", "ses_reader"])
+    const fresh = buildRequests([{ type: "user", id: "u", text: "x" }, { type: "assistant", id: "a", content: [{ type: "tool", id: "t", name: "execute", state: { status: "completed", metadata: { toolCalls: [{ tool: "agent", status: "completed", input: { prompt: "p", label: "reader" } }] } } }] }])
+    linkChildren(fresh, [{ id: "ses_other", title: "other" }, { id: "ses_reader", title: "reader" }])
+    expect(fresh[0].steps[0].tools[0].child).toBe("ses_reader")
+  })
+
+  test("show how the subagent's session is doing, not the call that started it", () => {
+    const tool = calls[0]
+    expect(toolStatusOf(tool)).toBe("ok")
+    tool.branch = branchOf({ id: "ses_child1", title: "Find the greeting" }, child.slice(0, 1).map((request) => ({ ...request, status: "running" as const })))
+    expect(toolStatusOf(tool)).toBe("running")
+    expect(explainTool(tool, "pt").summary).toBe("Um subagente está trabalhando em: Find the greeting.")
+    tool.branch = branchOf({ id: "ses_child1", title: "Find the greeting" }, child)
+    expect(toolStatusOf(tool)).toBe("ok")
+    expect(branchNote(tool, "pt")).toBe("explore · 2 etapas · Find the greeting")
+    const said = explainTool(tool, "pt")
+    expect(said.title).toBe("subagent · agente explore")
+    expect(said.summary).toBe("Passou uma tarefa a um subagente: Find the greeting.")
+    expect(said.facts).toEqual(["O subagente fez 2 etapas e 1 chamada de ferramenta", "2,5 s"])
+    expect(said.tokens?.counts).toEqual({ input: 120, output: 15, reasoning: 0, cacheRead: 200, cacheWrite: 0 })
+    expect(said.sections.map((section) => section.label)).toEqual(["Objetivo", "Tarefa", "O que o subagente fez", "Resposta do subagente"])
+    expect(said.sections[2].text).toBe("- Leu a.txt")
+    expect(said.sections[3].text).toBe("The greeting is in a.txt.")
+    expect(explainTool(calls[1], "en").facts).toEqual(["Its session has not been found yet"])
+  })
+
+  test("keep the request running while a subagent works, and leave out the call's own answer", () => {
+    const requests = buildRequests([
+      { type: "user", id: "u", text: "x" },
+      { type: "assistant", id: "a", finish: "stop", content: [{ type: "tool", id: "t", name: "subagent", state: { status: "completed", input: { description: "d" }, content: [{ type: "text", text: "The subagent is working in the background" }], metadata: { sessionID: "ses_1" } } }] },
+      { type: "idle", id: "i", outcome: "succeeded" },
+    ])
+    expect(requests[0].status).toBe("ok")
+    const tool = requests[0].steps[0].tools[0]
+    tool.branch = { id: "ses_1", title: "d", status: "running", requests: [] }
+    holdForBranches(requests)
+    expect(requests[0].status).toBe("running")
+    expect(requests[0].outcome).toBeUndefined()
+    expect(explainTool(tool, "en").sections.map((section) => section.label)).toEqual(["Purpose"])
+  })
+
+  test("never fold two subagents into one box", () => {
+    const twice = buildRequests([{ type: "user", id: "u", text: "x" }, { type: "assistant", id: "a", content: [1, 2].map((n) => ({ type: "tool", id: `t${n}`, name: "subagent", state: { status: "completed", input: { description: "Same" }, metadata: { sessionID: `ses_${n}` } } })) }])
+    expect(twice[0].steps[0].tools.map((tool) => tool.count)).toEqual([1, 1])
   })
 })
